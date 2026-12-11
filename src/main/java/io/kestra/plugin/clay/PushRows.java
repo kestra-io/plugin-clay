@@ -1,15 +1,26 @@
 package io.kestra.plugin.clay;
 
+import java.net.ConnectException;
 import java.net.URI;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
+
+import javax.net.ssl.SSLHandshakeException;
 
 import io.kestra.core.http.HttpRequest;
 import io.kestra.core.http.HttpResponse;
 import io.kestra.core.http.client.HttpClient;
+import io.kestra.core.exceptions.IllegalVariableEvaluationException;
 import io.kestra.core.http.client.HttpClientException;
+import io.kestra.core.http.client.HttpClientRequestException;
+import io.kestra.core.http.client.HttpClientResponseException;
 import io.kestra.core.http.client.configurations.HttpConfiguration;
 import io.kestra.core.http.client.configurations.TimeoutConfiguration;
 import io.kestra.core.models.annotations.Example;
@@ -19,9 +30,9 @@ import io.kestra.core.models.property.Data;
 import io.kestra.core.models.property.Property;
 import io.kestra.core.models.tasks.RunnableTask;
 import io.kestra.core.models.tasks.Task;
+import io.kestra.core.models.tasks.retrys.AbstractRetry;
 import io.kestra.core.models.tasks.retrys.Exponential;
 import io.kestra.core.runners.RunContext;
-import io.kestra.core.utils.RetryUtils;
 import io.swagger.v3.oas.annotations.media.Schema;
 import jakarta.validation.constraints.Max;
 import jakarta.validation.constraints.Min;
@@ -42,7 +53,10 @@ import lombok.experimental.SuperBuilder;
     title = "Push rows to a Clay table",
     description = """
         Sends records to a Clay table through its inbound webhook, in sequential batches. \
-        Network errors, HTTP 429 and HTTP 5xx responses are retried up to 3 times with exponential backoff."""
+        Each chunk is retried on its own: by default, network errors, HTTP 429 and HTTP 5xx responses are \
+        retried up to 3 times with exponential backoff (1s, then 2s, at most 10s). Set `options.retry` to \
+        change the policy. The task no longer waits for a `Retry-After` header itself; the underlying HTTP \
+        library still honors it once for a 429 or 503 before the policy's retries."""
 )
 @Plugin(
     examples = {
@@ -96,7 +110,12 @@ public class PushRows extends Task implements RunnableTask<PushRows.Output> {
     private static final int MAX_ROWS_PER_EXECUTION = 50_000;
     private static final int MAX_CHUNK_SIZE = 5_000;
     private static final int ERROR_BODY_EXCERPT_LENGTH = 200;
-    private static final long MAX_RETRY_AFTER_SECONDS = 30;
+    private static final String METHOD = "POST";
+    // Statuses retried by default: a 429 or any 5xx.
+    private static final List<Integer> RETRIABLE_STATUS_CODES = Stream.concat(
+        Stream.of(429),
+        IntStream.rangeClosed(500, 599).boxed()
+    ).toList();
     private static final Exponential RETRY_POLICY = Exponential.builder()
         .interval(Duration.ofSeconds(1))
         .maxInterval(Duration.ofSeconds(10))
@@ -159,6 +178,20 @@ public class PushRows extends Task implements RunnableTask<PushRows.Output> {
     @PluginProperty(group = "reliability")
     private Property<Boolean> failOnPartialError = Property.ofValue(true);
 
+    @Schema(
+        title = "HTTP client options",
+        description = """
+            Optional Kestra HTTP configuration (timeouts, proxy, retry) for the webhook calls. Set `retry` to \
+            change the retry policy of each chunk; it defaults to an exponential backoff of 1s, at most 10s, \
+            for 3 attempts. User-set `retryOnStatusCodesByMethod`, `retryOnStatusCodes` and \
+            `retryableTransportFailureMethods` are kept; unset ones default to retrying the webhook call on \
+            a 429, any 5xx and any network error. `timeout` defaults to a 10s connect and a 30s read-idle \
+            timeout. `allowFailed` and `allowedResponseCodes` are ignored: a non-2xx response always fails \
+            the chunk."""
+    )
+    @PluginProperty(group = "advanced")
+    private HttpConfiguration options;
+
     @Override
     public Output run(RunContext runContext) throws Exception {
         var rWebhookUrl = runContext.render(this.webhookUrl).as(String.class)
@@ -203,23 +236,21 @@ public class PushRows extends Task implements RunnableTask<PushRows.Output> {
         var failedChunks = new ArrayList<Integer>();
         var successfulRows = 0L;
 
-        var retryer = RetryUtils.Instance.<Void, IllegalStateException>builder()
-            .policy(RETRY_POLICY)
-            .logger(runContext.logger())
-            .failureFunction(PushRows::retriesExhausted)
-            .build();
+        var httpConfiguration = httpConfiguration();
+        var retryPolicy = new RetryPolicy(
+            retriedStatusCodes(runContext, httpConfiguration),
+            retriesTransportFailures(runContext, httpConfiguration),
+            httpConfiguration.getRetry() != null ? httpConfiguration.getRetry().getMaxAttempts() : null
+        );
 
         try (var client = HttpClient.builder()
             .runContext(runContext)
-            .configuration(HttpConfiguration.builder()
-                .allowFailed(Property.ofValue(true))
-                .timeout(TIMEOUT)
-                .build())
+            .configuration(httpConfiguration)
             .build()) {
             for (var chunkIndex = 0; chunkIndex < chunks.size(); chunkIndex++) {
                 var chunk = chunks.get(chunkIndex);
                 try {
-                    sendChunk(retryer, client, webhookUri, rAuthToken, chunk, chunkIndex);
+                    sendChunk(retryPolicy, client, webhookUri, rAuthToken, chunk, chunkIndex);
                     successfulRows += chunk.size();
                 } catch (Exception e) {
                     if (e instanceof InterruptedException || e.getCause() instanceof InterruptedException) {
@@ -272,73 +303,127 @@ public class PushRows extends Task implements RunnableTask<PushRows.Output> {
         return chunks;
     }
 
-    private static IllegalStateException retriesExhausted(RetryUtils.RetryFailed failed) {
-        var cause = failed.getCause();
-        var message = cause instanceof RetryableClayException retryable
-            ? retryable.summary + " after " + failed.getAttemptCount() + " attempts" + retryable.detail
-            : cause.getMessage() + " after " + failed.getAttemptCount() + " attempts";
-        return new IllegalStateException(message, cause);
+    /**
+     * The HTTP client runs the retry of each chunk. Anything the user set in {@link #options} is kept; unset parts
+     * get the plugin defaults, which keep its former behavior.
+     */
+    HttpConfiguration httpConfiguration() {
+        var builder = this.options != null ? this.options.toBuilder() : HttpConfiguration.builder();
+        // Core's builder fills the retry fields with its defaults, so a field equal to that default counts as unset.
+        var defaults = HttpConfiguration.builder().build();
+
+        if (this.options == null || this.options.getTimeout() == null) {
+            builder.timeout(TIMEOUT);
+        }
+
+        if (this.options == null || isUnsetRetry(this.options.getRetry(), defaults.getRetry())) {
+            builder.retry(RETRY_POLICY);
+        }
+
+        if (
+            this.options == null || (this.options.getRetryOnStatusCodesByMethod() == null
+                && Objects.equals(this.options.getRetryOnStatusCodes(), defaults.getRetryOnStatusCodes()))
+        ) {
+            // Core never retries a POST on a status code unless it has an entry here.
+            builder.retryOnStatusCodesByMethod(Property.ofValue(Map.of(METHOD, RETRIABLE_STATUS_CODES)));
+        }
+
+        if (this.options == null || Objects.equals(this.options.getRetryableTransportFailureMethods(), defaults.getRetryableTransportFailureMethods())) {
+            builder.retryableTransportFailureMethods(Property.ofValue(List.of(METHOD)));
+        }
+
+        // Core retries a status code only when the response is not allowed, so a failed response must throw.
+        return builder
+            .allowFailed(Property.ofValue(false))
+            .allowedResponseCodes(null)
+            .build();
+    }
+
+    private static boolean isUnsetRetry(AbstractRetry retry, AbstractRetry coreDefault) {
+        if (retry == null) {
+            return true;
+        }
+        return retry instanceof Exponential e && coreDefault instanceof Exponential d
+            && Objects.equals(e.getInterval(), d.getInterval())
+            && Objects.equals(e.getMaxInterval(), d.getMaxInterval())
+            && Objects.equals(e.getDelayFactor(), d.getDelayFactor())
+            && Objects.equals(e.getMaxAttempts(), d.getMaxAttempts());
+    }
+
+    // Mirrors how core picks the status codes it retries for a method.
+    @SuppressWarnings("unchecked")
+    private static List<Integer> retriedStatusCodes(RunContext runContext, HttpConfiguration configuration) throws IllegalVariableEvaluationException {
+        if (configuration.getRetryOnStatusCodesByMethod() != null) {
+            Map<String, List<Integer>> byMethod = runContext.render(configuration.getRetryOnStatusCodesByMethod()).asMap(String.class, List.class);
+            for (var entry : byMethod.entrySet()) {
+                if (entry.getKey().equalsIgnoreCase(METHOD)) {
+                    return entry.getValue();
+                }
+            }
+        }
+        return List.of();
+    }
+
+    private static boolean retriesTransportFailures(RunContext runContext, HttpConfiguration configuration) throws IllegalVariableEvaluationException {
+        return runContext.render(configuration.getRetryableTransportFailureMethods()).asList(String.class).stream()
+            .anyMatch(method -> method.toUpperCase(Locale.ROOT).equals(METHOD));
+    }
+
+    /** What the HTTP client retries for the webhook call, to word the error of a failed chunk. */
+    private record RetryPolicy(List<Integer> statusCodes, boolean transportFailures, Integer maxAttempts) {
+        String exhausted() {
+            return maxAttempts != null ? " after " + maxAttempts + " attempts" : " after retrying";
+        }
     }
 
     private static void sendChunk(
-        RetryUtils.Instance<Void, IllegalStateException> retryer,
+        RetryPolicy retryPolicy,
         HttpClient client,
         URI webhookUri,
         String authToken,
         List<Map<String, Object>> rows,
         int chunkIndex
-    ) {
-        retryer.runRetryIf(
-            throwable -> throwable instanceof RetryableClayException,
-            () ->
-            {
-                var requestBuilder = HttpRequest.builder()
-                    .method("POST")
-                    .uri(webhookUri)
-                    .body(HttpRequest.JsonRequestBody.builder().content(rows).build());
+    ) throws IllegalVariableEvaluationException {
+        var requestBuilder = HttpRequest.builder()
+            .method(METHOD)
+            .uri(webhookUri)
+            .body(HttpRequest.JsonRequestBody.builder().content(rows).build());
 
-                if (authToken != null && !authToken.isBlank()) {
-                    requestBuilder.addHeader("Authorization", "Bearer " + authToken);
-                }
+        if (authToken != null && !authToken.isBlank()) {
+            requestBuilder.addHeader("Authorization", "Bearer " + authToken);
+        }
 
-                HttpResponse<String> response;
-                try {
-                    response = client.request(requestBuilder.build(), String.class);
-                } catch (HttpClientException e) {
-                    throw new RetryableClayException("Clay webhook is unreachable for chunk " + chunkIndex + " (" + e.getMessage() + ")", "", e);
-                }
+        HttpResponse<String> response;
+        try {
+            response = client.request(requestBuilder.build(), String.class);
+        } catch (HttpClientResponseException e) {
+            var statusCode = e.getResponse().getStatus().getCode();
+            var summary = "Clay returned HTTP " + statusCode + " for chunk " + chunkIndex;
+            var attempts = retryPolicy.statusCodes().contains(statusCode) ? retryPolicy.exhausted() : "";
+            throw new IllegalStateException(summary + attempts + bodyExcerpt(responseBody(e)), e);
+        } catch (HttpClientRequestException e) {
+            // Core always retries a refused connection, since the request never reached Clay, but never a TLS handshake failure.
+            var retried = retryPolicy.transportFailures() && !(e.getCause() instanceof SSLHandshakeException)
+                || e.getCause() instanceof ConnectException;
+            throw new IllegalStateException(
+                "Clay webhook is unreachable for chunk " + chunkIndex + " (" + e.getMessage() + ")" + (retried ? retryPolicy.exhausted() : ""), e
+            );
+        } catch (HttpClientException e) {
+            throw new IllegalStateException("Clay webhook is unreachable for chunk " + chunkIndex + " (" + e.getMessage() + ")", e);
+        }
 
-                var statusCode = response.getStatus().getCode();
-                if (statusCode >= 200 && statusCode < 300) {
-                    return null;
-                }
-
-                var detail = bodyExcerpt(response.getBody());
-                var summary = "Clay returned HTTP " + statusCode + " for chunk " + chunkIndex;
-                if (statusCode == 429 || statusCode >= 500) {
-                    if (statusCode == 429) {
-                        waitForRetryAfter(response);
-                    }
-                    throw new RetryableClayException(summary, detail, null);
-                }
-                throw new IllegalStateException(summary + detail);
-            }
-        );
+        var statusCode = response.getStatus().getCode();
+        if (statusCode < 200 || statusCode >= 300) {
+            throw new IllegalStateException("Clay returned HTTP " + statusCode + " for chunk " + chunkIndex + bodyExcerpt(response.getBody()));
+        }
     }
 
-    private static void waitForRetryAfter(HttpResponse<String> response) throws InterruptedException {
-        var retryAfter = response.getHeaders().firstValue("Retry-After").orElse(null);
-        if (retryAfter == null) {
-            return;
-        }
-        try {
-            var seconds = Math.min(Long.parseLong(retryAfter.trim()), MAX_RETRY_AFTER_SECONDS);
-            if (seconds > 0) {
-                Thread.sleep(Duration.ofSeconds(seconds));
-            }
-        } catch (NumberFormatException ignored) {
-            // HTTP-date form is not supported; fall back to the exponential policy
-        }
+    private static String responseBody(HttpClientResponseException e) {
+        return switch (e.getResponse().getBody()) {
+            case byte[] bytes -> new String(bytes, StandardCharsets.UTF_8);
+            case String string -> string;
+            case null, default -> null;
+        };
     }
 
     private static String bodyExcerpt(String body) {
@@ -347,17 +432,6 @@ public class PushRows extends Task implements RunnableTask<PushRows.Output> {
         }
         var trimmed = body.strip();
         return ": " + (trimmed.length() > ERROR_BODY_EXCERPT_LENGTH ? trimmed.substring(0, ERROR_BODY_EXCERPT_LENGTH) + "..." : trimmed);
-    }
-
-    private static class RetryableClayException extends RuntimeException {
-        private final String summary;
-        private final String detail;
-
-        private RetryableClayException(String summary, String detail, Throwable cause) {
-            super(summary + detail, cause);
-            this.summary = summary;
-            this.detail = detail;
-        }
     }
 
     @Builder
